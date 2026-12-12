@@ -15,7 +15,7 @@ build/
 *.keystore
 captures/
 
-# Rust/Node (预留)
+# Rust/Node（预留）
 node_modules/
 dist/
 
