@@ -300,16 +300,21 @@ internal static class Program
         source.Start();
 
         var silence = new byte[frameBytes];
+        // 发送节拍（微秒）。蓝牙耳机的实际播放速率和标称 20ms/帧有零点几个百分点的偏差，
+        // 固定节拍会慢慢把手机端的抖动缓冲抽干，所以按手机回传的欠载/积压做微小闭环调整。
+        var periodUs = new int[] { 20000 };
         var pacer = new Thread(() =>
         {
             var sw = System.Diagnostics.Stopwatch.StartNew();
             long n = 0;
             while (!cts.IsCancellationRequested)
             {
-                long dueMs = n * 20;
-                long wait = dueMs - sw.ElapsedMilliseconds;
-                if (wait > 2) Thread.Sleep((int)(wait - 1));
-                while (sw.ElapsedMilliseconds < dueMs && !cts.IsCancellationRequested) Thread.SpinWait(300);
+                long per = Volatile.Read(ref periodUs[0]);
+                long dueUs = n * per;
+                double nowUs = sw.Elapsed.TotalMilliseconds * 1000.0;
+                double waitUs = dueUs - nowUs;
+                if (waitUs > 2000) Thread.Sleep((int)(waitUs / 1000.0) - 1);
+                while (sw.Elapsed.TotalMilliseconds * 1000.0 < dueUs && !cts.IsCancellationRequested) Thread.SpinWait(300);
                 if (cts.IsCancellationRequested) break;
                 if (pending.TryTake(out var frame, 0)) sender.SendAudio(frame);
                 else { sender.SendAudio(silence); Interlocked.Increment(ref padded); }
@@ -332,7 +337,16 @@ internal static class Program
                 double secs = reportTimer.Elapsed.TotalSeconds;
                 var frames = Interlocked.Exchange(ref sent, 0);
                 reportTimer.Restart();
-                Console.WriteLine($"[send] {total.Elapsed.TotalSeconds,5:F0}s  {frames / secs,5:F1} 帧/s  补={Interlocked.Read(ref padded)}" +
+                // 闭环：欠载在涨说明我们发得偏慢；积压偏多说明发得偏快。每次只动 0.05–0.25%
+                int pm = Volatile.Read(ref periodUs[0]);
+                if (phone.Buffered > 0)
+                {
+                    if (phone.UnderrunDelta >= 2) pm = Math.Max(19500, pm - 50);
+                    else if (phone.Buffered >= 5) pm = Math.Min(20500, pm + 25);
+                    else if (phone.UnderrunDelta == 0 && phone.Buffered <= 2) pm = Math.Max(19600, pm - 25);
+                    Volatile.Write(ref periodUs[0], pm);
+                }
+                Console.WriteLine($"[send] {total.Elapsed.TotalSeconds,5:F0}s  {frames / secs,5:F1} 帧/s  补={Interlocked.Read(ref padded)}  节拍={pm / 1000.0:F2}ms" +
                                   phone.Describe());
             }
         }
@@ -353,6 +367,8 @@ internal static class Program
         public long RttMs = -1;
         public long WrittenPerSec = -1;
         public long WriteBlockedMs = -1;
+        public long UnderrunDelta = 0;
+        public long PrevUnderruns = -1;
         public long UpdatedAtMs;
 
         public string Describe()
@@ -404,6 +420,11 @@ internal static class Program
             stats.Buffered = BinaryPrimitives.ReadUInt16LittleEndian(p[2..]);
             stats.Underruns = BinaryPrimitives.ReadUInt16LittleEndian(p[4..]);
             stats.Lost = BinaryPrimitives.ReadUInt16LittleEndian(p[6..]);
+            if (stats.PrevUnderruns >= 0 && stats.Underruns >= stats.PrevUnderruns)
+                stats.UnderrunDelta = stats.Underruns - stats.PrevUnderruns;
+            else
+                stats.UnderrunDelta = 0;
+            stats.PrevUnderruns = stats.Underruns;
             if (p.Length >= 12)
             {
                 stats.WrittenPerSec = BinaryPrimitives.ReadUInt16LittleEndian(p[8..]);

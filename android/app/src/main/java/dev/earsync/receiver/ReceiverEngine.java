@@ -228,8 +228,16 @@ final class ReceiverEngine {
 
     private void push(long seq, byte[] data) {
         synchronized (lock) {
-            if (primed && seq < nextSeq) {      // 迟到帧
-                return;
+            if (primed && seq < nextSeq) {
+                if (nextSeq - seq > 100) {
+                    // 发送端重启：序号大幅回退。必须重新对齐，否则新序号永远被当成迟到帧丢掉
+                    buffer.clear();
+                    primed = false;
+                    nextSeq = seq;
+                    listener.onLog("检测到发送端重启，序号已重新对齐");
+                } else {
+                    return;                     // 迟到帧
+                }
             }
             if (buffer.size() >= MAX_DEPTH && !buffer.containsKey(seq)) {
                 Long oldest = buffer.isEmpty() ? null : buffer.firstKey();
@@ -264,7 +272,13 @@ final class ReceiverEngine {
                     if (!buffer.isEmpty()) {
                         Long next = buffer.firstKey();
                         if (next != null && next > nextSeq) {
-                            lostTotal += next - nextSeq;
+                            long gap = next - nextSeq;
+                            if (gap > 100) {
+                                nextSeq = next;      // 断流太久：重新对齐，不算丢包
+                            } else {
+                                lostTotal += gap;
+                                nextSeq = next;
+                            }
                             nextSeq = next + 1;
                             return buffer.remove(next);
                         }
