@@ -9,6 +9,7 @@ import android.util.Log;
 import java.io.IOException;
 import java.net.DatagramPacket;
 import java.net.DatagramSocket;
+import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.SocketAddress;
 import java.util.Map;
@@ -28,7 +29,7 @@ final class ReceiverEngine {
     }
 
     private static final String TAG = "EarSync";
-    private static final int TARGET_DEPTH = 3;   // 帧
+    private static final int TARGET_DEPTH = 2;   // 帧（局域网零丢包，2 帧=40ms 够用）
     private static final int MAX_DEPTH = 8;
     private static final int MAX_PACKET = 4096;
 
@@ -60,6 +61,10 @@ final class ReceiverEngine {
     volatile String remote;
 
     private long minDelta = Long.MAX_VALUE;
+
+    // 最近一个数据包/控制包的来源，用来把统计回传给 PC 发送端
+    private volatile InetAddress peerAddr;
+    private volatile int peerPort;
 
     ReceiverEngine(int port, Listener listener) {
         this.port = port;
@@ -132,6 +137,7 @@ final class ReceiverEngine {
                     }
                     case Protocol.TYPE_AUDIO: {
                         if (frameBytes <= 0 || h.length != frameBytes) break;
+                        if (from instanceof InetSocketAddress isa) { peerAddr = isa.getAddress(); peerPort = isa.getPort(); }
                         long delta = arrival - h.tsMs;
                         if (delta < minDelta) minDelta = delta;
                         delayNow = delta - minDelta;
@@ -144,6 +150,7 @@ final class ReceiverEngine {
                         break;
                     }
                     case Protocol.TYPE_PING: {
+                        if (from instanceof InetSocketAddress isa) { peerAddr = isa.getAddress(); peerPort = isa.getPort(); }
                         byte[] out = new byte[Protocol.HEADER_SIZE];
                         Protocol.writeHeader(out, Protocol.TYPE_PONG, h.seq, SystemClock.elapsedRealtime());
                         try { s.send(new DatagramPacket(out, out.length, from)); } catch (IOException ignored) {}
@@ -169,7 +176,11 @@ final class ReceiverEngine {
         channels = ch;
         frameBytes = rate / 50 * ch * 2;
 
-        int bufBytes = frameBytes * 4;
+        // 低延迟要点：AudioTrack 自己的缓冲要尽量小，否则会和抖动缓冲叠加成双重延迟
+        int minBuf = AudioTrack.getMinBufferSize(rate,
+                ch == 2 ? AudioFormat.CHANNEL_OUT_STEREO : AudioFormat.CHANNEL_OUT_MONO,
+                AudioFormat.ENCODING_PCM_16BIT);
+        int bufBytes = Math.max(minBuf, frameBytes * 2);
         AudioAttributes attrs = new AudioAttributes.Builder()
                 .setUsage(AudioAttributes.USAGE_MEDIA)
                 .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
@@ -185,6 +196,7 @@ final class ReceiverEngine {
                 .setAudioFormat(format)
                 .setBufferSizeInBytes(bufBytes)
                 .setTransferMode(AudioTrack.MODE_STREAM)
+                .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
                 .build();
         track.play();
 
@@ -227,25 +239,37 @@ final class ReceiverEngine {
         }
     }
 
-    private byte[] pop() {
+    /** 阻塞取下一帧；最多等 timeoutMs。返回 null 表示这段时间里真的没有数据。 */
+    private byte[] pop(long timeoutMs) {
         synchronized (lock) {
-            if (!primed) return null;
-            byte[] exact = buffer.remove(nextSeq);
-            if (exact != null) {
-                nextSeq++;
-                return exact;
-            }
-            if (buffer.isEmpty()) {
-                underruns++;
-                return null;
-            }
-            Long next = buffer.firstKey();
-            if (next > nextSeq) {
-                lostTotal += next - nextSeq;
-                nextSeq = next;
-                byte[] f = buffer.remove(next);
-                nextSeq++;
-                return f;
+            long deadline = SystemClock.elapsedRealtime() + timeoutMs;
+            while (running) {
+                if (!primed && buffer.size() >= TARGET_DEPTH) {
+                    nextSeq = buffer.firstKey();
+                    primed = true;
+                }
+                if (primed) {
+                    byte[] exact = buffer.remove(nextSeq);
+                    if (exact != null) {
+                        nextSeq++;
+                        return exact;
+                    }
+                    if (!buffer.isEmpty()) {
+                        Long next = buffer.firstKey();
+                        if (next != null && next > nextSeq) {
+                            lostTotal += next - nextSeq;
+                            nextSeq = next + 1;
+                            return buffer.remove(next);
+                        }
+                    }
+                }
+                long left = deadline - SystemClock.elapsedRealtime();
+                if (left <= 0) return null;
+                try {
+                    lock.wait(Math.min(20, left));
+                } catch (InterruptedException e) {
+                    return null;
+                }
             }
             return null;
         }
@@ -261,8 +285,14 @@ final class ReceiverEngine {
                 sleep(20);
                 continue;
             }
-            byte[] frame = pop();
-            if (frame == null) frame = new byte[fb];   // 欠载补静音，保持节奏
+            byte[] frame = pop(40);
+            if (frame == null) {
+                // 真的没数据：计数后直接等下一轮，不要写静音帧——写静音会把
+                // AudioTrack 灌满，凭空多出几十毫秒的延迟
+                underruns++;
+                bufferedFrames = bufferSize();
+                continue;
+            }
             try {
                 t.write(frame, 0, frame.length);       // 阻塞写入，天然按实时速率推进
             } catch (Exception e) {
@@ -284,6 +314,24 @@ final class ReceiverEngine {
             packetsPerSec = now - last;
             last = now;
             bufferedFrames = bufferSize();
+            sendStats();
+        }
+    }
+
+    /** 每秒把本机统计回传给 PC，方便在电脑侧看数字，不用一直盯着手机屏幕。 */
+    private void sendStats() {
+        DatagramSocket s = socket;
+        InetAddress addr = peerAddr;
+        if (s == null || s.isClosed() || addr == null) return;
+        byte[] out = new byte[Protocol.HEADER_SIZE + Protocol.STATS_SIZE];
+        Protocol.writeHeader(out, Protocol.TYPE_STATS, 0, SystemClock.elapsedRealtime(), Protocol.STATS_SIZE);
+        Protocol.writeShortLE(out, Protocol.HEADER_SIZE, (int) Math.min(65535, packetsPerSec));
+        Protocol.writeShortLE(out, Protocol.HEADER_SIZE + 2, Math.min(65535, bufferedFrames));
+        Protocol.writeShortLE(out, Protocol.HEADER_SIZE + 4, (int) Math.min(65535, underruns));
+        Protocol.writeShortLE(out, Protocol.HEADER_SIZE + 6, (int) Math.min(65535, lostTotal));
+        try {
+            s.send(new DatagramPacket(out, out.length, addr, peerPort));
+        } catch (IOException ignored) {
         }
     }
 

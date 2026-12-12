@@ -25,7 +25,7 @@ internal abstract class SourceBase : IDisposable
 /// </summary>
 internal sealed class LoopbackSource : SourceBase
 {
-    private readonly WasapiLoopbackCapture _cap = new();
+    private readonly WasapiLoopbackCapture _cap;
     private readonly object _lock = new();
     private readonly List<short> _acc = new();
     private readonly int _samplesPerFrame;
@@ -33,8 +33,12 @@ internal sealed class LoopbackSource : SourceBase
 
     public override HelloInfo Hello { get; }
 
-    public LoopbackSource()
+    public LoopbackSource(string? deviceMatch = null)
     {
+        var device = Resolve(deviceMatch);
+        _cap = device is null ? new WasapiLoopbackCapture() : new WasapiLoopbackCapture(device);
+        Console.WriteLine($"[cap] 采集端点: {(device is null ? "系统默认" : device.FriendlyName)}");
+
         var fmt = _cap.WaveFormat;
         _samplesPerFrame = Math.Max(1, fmt.SampleRate / (1000 / Protocol.FrameMs));
         Hello = new HelloInfo(Protocol.Magic, (uint)fmt.SampleRate, 2, HelloInfo.FormatInt16);
@@ -45,6 +49,20 @@ internal sealed class LoopbackSource : SourceBase
             if (_running && e.Exception is not null)
                 Console.Error.WriteLine($"!! 采集停止: {e.Exception.Message}");
         };
+    }
+
+    private static NAudio.CoreAudioApi.MMDevice? Resolve(string? match)
+    {
+        if (string.IsNullOrWhiteSpace(match)) return null;
+        using var en = new NAudio.CoreAudioApi.MMDeviceEnumerator();
+        var coll = en.EnumerateAudioEndPoints(NAudio.CoreAudioApi.DataFlow.Render, NAudio.CoreAudioApi.DeviceState.Active);
+        for (int i = 0; i < coll.Count; i++)
+        {
+            var d = coll[i];
+            if (d.FriendlyName.Contains(match, StringComparison.OrdinalIgnoreCase)) return d;
+            d.Dispose();
+        }
+        throw new ArgumentException($"找不到名字里包含 \"{match}\" 的播放端点");
     }
 
     public override void Start()

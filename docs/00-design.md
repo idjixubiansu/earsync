@@ -652,3 +652,39 @@ AudioBridge/
 - Google Play target API 要求：https://support.google.com/googleplay/android-developer/answer/11926878
 - RFC 9382 (SPAKE2)：https://www.rfc-editor.org/rfc/rfc9382
 - RFC 9383 (SPAKE2+)：https://www.rfc-editor.org/rfc/rfc9383
+
+## 7. 实测记录
+
+设备：Windows 笔记本（Realtek 扬声器做采集源）+ 荣耀 WIN PRO MAX+（MagicOS）+ FIIO BTR11（AAC）。
+
+### 7.1 PC 端链路（本机 loopback，2026-12-12）
+
+| 项目 | 实测 |
+| --- | --- |
+| 发送帧率 | 49.6–50.7 帧/s（20ms 帧） |
+| 收包率 | 50 pkt/s，丢包 ≈ 0 |
+| UDP RTT（手机回 PONG） | 15–16 ms，偶发 63/94 ms |
+| 抖动缓冲深度 | 2–3 帧（40–60ms） |
+
+PC 侧总开销 = 采集攒帧 ~20ms + 网络 ~10ms + 抖动缓冲 40ms ≈ **70ms**，可精确控制。
+
+### 7.2 手机 → 耳机（App 内自测，5 次哒声一致投票）
+
+测法：同一套 AudioTrack（USAGE_MEDIA/MUSIC）连放 5 个 30ms 1kHz 脉冲，麦克风近场录音，
+1kHz 窄带能量（Goertzel）找峰，与播放头 `getPlaybackHeadPosition()` 对齐。
+量的是"App 把这一帧交给系统"到"声音进耳朵"，含 AudioTrack 缓冲 + 蓝牙编码传输 + 空气 + 麦克风。
+
+| 配置 | 单程延迟 | 一致性 |
+| --- | --- | --- |
+| AAC，普通 AudioTrack（16000 帧缓冲） | **370 ms** | 5/5，每下都是 +370 |
+| AAC，`PERFORMANCE_MODE_LOW_LATENCY` | **290 ms**（280/300/300/300/290） | 5/5，离散 ±10ms |
+
+结论：
+
+1. 低延迟播放模式在 A2DP 上**确实有效**，省了约 80ms（缓冲从 App 侧挪走了）；
+2. 剩余 ~290ms 是 AAC 编码 + 蓝牙栈 + BTR11 解码缓冲的固有开销，App 侧已无可压缩空间；
+3. 端到端现实值与本文档 §2.3 的估计（250–420ms）一致：**70 + 290 ≈ 360ms**；
+4. 想再往下必须换传输：LE Audio/LC3（~50–100ms）、aptX LL（~40ms）、或直接有线。SBC/AAC 的 A2DP 到不了 150ms 以内。
+
+使用者判断（2026-12-12）："这个延迟很可以了，跟我之前的蓝牙耳机接近，如果后续能稳定做到这个延迟就完全足够。"
+因此 300ms 的目标按"手机侧 ≤300ms、端到端 ≤400ms"重新定义，不再追求 <150ms。

@@ -22,6 +22,8 @@ public final class MainActivity extends Activity {
     private TextView status;
     private TextView logView;
     private boolean running;
+    private boolean pendingSelfTest;
+    private TextView stView;
     private final Handler handler = new Handler(Looper.getMainLooper());
 
     private final Runnable ticker = new Runnable() {
@@ -71,6 +73,16 @@ public final class MainActivity extends Activity {
             }
         });
         root.addView(toggle);
+
+        Button selfTest = new Button(this);
+        selfTest.setText("延迟自测（戴好耳机，约 8 秒）");
+        selfTest.setOnClickListener(v -> runSelfTest());
+        root.addView(selfTest);
+
+        stView = new TextView(this);
+        stView.setTextSize(13);
+        stView.setText("自测结果会显示在这里");
+        root.addView(stView);
 
         status = new TextView(this);
         status.setText("未启动");
@@ -122,5 +134,23 @@ public final class MainActivity extends Activity {
     @Override
     public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == 2) {
+            if (grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
+                runSelfTest();
+            } else {
+                stView.setText("没有麦克风权限，无法自测");
+            }
+        }
+    }
+
+    private void runSelfTest() {
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            pendingSelfTest = true;
+            requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, 2);
+            return;
+        }
+        pendingSelfTest = false;
+        stView.setText("测量中… 耳机戴好、别出声（约 8 秒）");
+        SelfTest.run(this, text -> runOnUiThread(() -> stView.setText(text)));
     }
 }

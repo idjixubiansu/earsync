@@ -10,6 +10,9 @@ final class Protocol {
     static final int TYPE_AUDIO = 2;
     static final int TYPE_PING = 3;
     static final int TYPE_PONG = 4;
+    /** 手机 -> PC 的回传统计：fps(u16) buffered(u16) underrun(u16) gap(u16)，共 8 字节 */
+    static final int TYPE_STATS = 5;
+    static final int STATS_SIZE = 8;
 
     private Protocol() {}
 
@@ -72,5 +75,16 @@ final class Protocol {
         for (int i = 0; i < 4; i++) b[10 + i] = (byte) (ts >>> (8 * i));
         b[14] = 0;
         b[15] = 0;
+    }
+
+    static void writeHeader(byte[] b, int type, long seq, long tsMs, int len) {
+        writeHeader(b, type, seq, tsMs);
+        b[14] = (byte) len;
+        b[15] = (byte) (len >>> 8);
+    }
+
+    static void writeShortLE(byte[] b, int o, int v) {
+        b[o] = (byte) v;
+        b[o + 1] = (byte) (v >>> 8);
     }
 }

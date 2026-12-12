@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.Net;
 using System.Net.Sockets;
 using EarSync.Core;
@@ -24,6 +25,7 @@ internal static class Program
                 "list" => Devices(),
                 "send" => RunSender(opts),
                 "receive" or "recv" => RunReceiver(opts),
+                "measure" => Measure.Run(opts),
                 _ => Fail($"未知子命令: {cmd}"),
             };
         }
@@ -97,7 +99,7 @@ internal static class Program
         return 0;
     }
 
-    private static IPEndPoint ParseEndpoint(Dictionary<string, string?> opts, string key)
+    internal static IPEndPoint ParseEndpoint(Dictionary<string, string?> opts, string key)
     {
         var raw = opts.TryGetValue(key, out var v) ? v : null;
         if (string.IsNullOrWhiteSpace(raw)) throw new ArgumentException($"缺少 --{key} <ip:port>");
@@ -116,17 +118,26 @@ internal static class Program
 
         using var udp = new UdpClient();
         udp.Client.SendBufferSize = 64 * 1024;
+        udp.Client.Bind(new IPEndPoint(IPAddress.Any, 0));   // 回传统计要走同一个 socket，必须先显式绑定
+
+        using var cts = new CancellationTokenSource();
+        Console.CancelKeyPress += (_, e) => { e.Cancel = true; cts.Cancel(); };
+
+        var phone = new PhoneStats();
+        var pingSent = new System.Collections.Concurrent.ConcurrentDictionary<long, long>();
+        var listener = new Thread(() => ListenReplies(udp, cts.Token, phone, pingSent)) { IsBackground = true, Name = "stats" };
+        listener.Start();
+        var pinger = new Thread(() => PingLoop(udp, ep, cts.Token, pingSent)) { IsBackground = true, Name = "ping" };
+        pinger.Start();
 
         var sender = new FrameSender(udp, ep);
 
-        SourceBase source = tone ? new ToneSource() : new LoopbackSource();
+        string? device = opts.TryGetValue("device", out var dv) ? dv : null;
+        SourceBase source = tone ? new ToneSource() : new LoopbackSource(device);
         sender.SendHello(source.Hello);
 
         Console.WriteLine($"[send] -> {ep}  {(tone ? "tone" : "loopback")}  " +
                           $"{source.Hello.SampleRate}Hz/{source.Hello.Channels}ch  20ms/帧");
-
-        using var cts = new CancellationTokenSource();
-        Console.CancelKeyPress += (_, e) => { e.Cancel = true; cts.Cancel(); };
 
         long sent = 0;
         source.FrameReady += frame =>
@@ -149,7 +160,8 @@ internal static class Program
                 double secs = reportTimer.Elapsed.TotalSeconds;
                 var frames = Interlocked.Exchange(ref sent, 0);
                 reportTimer.Restart();
-                Console.WriteLine($"[send] {total.Elapsed.TotalSeconds,5:F0}s  {frames / secs,5:F1} 帧/s");
+                Console.WriteLine($"[send] {total.Elapsed.TotalSeconds,5:F0}s  {frames / secs,5:F1} 帧/s" +
+                                  phone.Describe());
             }
         }
 
@@ -157,8 +169,70 @@ internal static class Program
         return 0;
     }
 
-    // ------------------------------------------------------------- receive
+    /// <summary>手机每秒回传一次的数字，让电脑侧就能看到接收端状态。</summary>
+    internal sealed class PhoneStats
+    {
+        public long PacketsPerSec = -1;
+        public long Buffered = -1;
+        public long Underruns = -1;
+        public long Lost = -1;
+        public long RttMs = -1;
+        public long UpdatedAtMs;
 
+        public string Describe()
+        {
+            if (UpdatedAtMs == 0) return "   手机: 无上报";
+            if (Environment.TickCount64 - UpdatedAtMs > 3000) return "   手机: 停止上报";
+            return $"   手机: {PacketsPerSec,3} pkt/s  buf={Buffered}  欠载={Underruns}  丢={Lost}  RTT={RttMs}ms";
+        }
+    }
+
+    internal static void PingLoop(UdpClient udp, IPEndPoint ep, CancellationToken token,
+                                 System.Collections.Concurrent.ConcurrentDictionary<long, long> sent)
+    {
+        long seq = 0;
+        while (!token.IsCancellationRequested)
+        {
+            long now = Environment.TickCount64;
+            sent[seq] = now;
+            FrameSender.SendControl(udp, ep, FrameType.Ping, (ulong)seq, (uint)now, ReadOnlySpan<byte>.Empty);
+            if (seq > 100) sent.TryRemove(seq - 100, out _);
+            seq++;
+            Thread.Sleep(500);
+        }
+    }
+
+    internal static void ListenReplies(UdpClient udp, CancellationToken token, PhoneStats stats,
+                                      System.Collections.Concurrent.ConcurrentDictionary<long, long> pingSent)
+    {
+        var remote = new IPEndPoint(IPAddress.Any, 0);
+        while (!token.IsCancellationRequested)
+        {
+            byte[] data;
+            try { data = udp.Receive(ref remote); }
+            catch (SocketException) { Thread.Sleep(30); continue; }
+            catch (ObjectDisposedException) { return; }
+
+            if (!FrameHeader.TryRead(data, out var h)) continue;
+
+            if (h.Type == FrameType.Pong)
+            {
+                if (pingSent.TryRemove((long)h.Seq, out var t0))
+                    stats.RttMs = Environment.TickCount64 - t0;
+                continue;
+            }
+            if (h.Type != FrameType.Stats || data.Length < Protocol.HeaderSize + 8) continue;
+
+            var p = data.AsSpan(Protocol.HeaderSize);
+            stats.PacketsPerSec = BinaryPrimitives.ReadUInt16LittleEndian(p);
+            stats.Buffered = BinaryPrimitives.ReadUInt16LittleEndian(p[2..]);
+            stats.Underruns = BinaryPrimitives.ReadUInt16LittleEndian(p[4..]);
+            stats.Lost = BinaryPrimitives.ReadUInt16LittleEndian(p[6..]);
+            stats.UpdatedAtMs = Environment.TickCount64;
+        }
+    }
+
+    // ------------------------------------------------------------- receive
     private static int RunReceiver(Dictionary<string, string?> opts)
     {
         int port = opts.TryGetValue("listen", out var p) && int.TryParse(p, out var pv) ? pv : 5004;
