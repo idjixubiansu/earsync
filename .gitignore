@@ -1,0 +1,33 @@
+# .NET
+bin/
+obj/
+*.user
+*.suo
+.vs/
+
+# Gradle / Android
+.gradle/
+local.properties
+build/
+*.apk
+*.aab
+*.jks
+*.keystore
+captures/
+
+# Rust/Node (预留)
+node_modules/
+dist/
+
+# 工具产物
+tools/**/out/
+*.tshark
+*.pcap
+*.pcapng
+
+# 编辑器
+.idea/
+.vscode/
+*.swp
+.DS_Store
+Thumbs.db
