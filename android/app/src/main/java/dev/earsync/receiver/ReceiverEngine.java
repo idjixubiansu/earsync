@@ -29,7 +29,7 @@ final class ReceiverEngine {
     }
 
     private static final String TAG = "EarSync";
-    private static final int TARGET_DEPTH = 2;   // 帧（局域网零丢包，2 帧=40ms 够用）
+    private static final int TARGET_DEPTH = 3;   // 帧（60ms，给时钟漂移留余量）
     private static final int MAX_DEPTH = 8;
     private static final int MAX_PACKET = 4096;
 
@@ -56,6 +56,13 @@ final class ReceiverEngine {
     volatile int bufferedFrames;
     volatile long lostTotal;
     volatile long underruns;
+    volatile long writtenPerSec;
+    private int writeErrors;
+    volatile long writeBlockedMs;
+    private long writtenTotal;
+    private long blockedTotal;
+    private long lastWritten;
+    private long lastBlocked;
     volatile long delayMin = -1;
     volatile long delayNow = -1;
     volatile String remote;
@@ -232,7 +239,7 @@ final class ReceiverEngine {
             buffer.put(seq, data);
 
             if (!primed && buffer.size() >= TARGET_DEPTH) {
-                nextSeq = buffer.firstKey();
+                trimToTargetLocked();
                 primed = true;
             }
             lock.notifyAll();
@@ -245,7 +252,7 @@ final class ReceiverEngine {
             long deadline = SystemClock.elapsedRealtime() + timeoutMs;
             while (running) {
                 if (!primed && buffer.size() >= TARGET_DEPTH) {
-                    nextSeq = buffer.firstKey();
+                    trimToTargetLocked();
                     primed = true;
                 }
                 if (primed) {
@@ -282,7 +289,16 @@ final class ReceiverEngine {
             AudioTrack t = track;
             int fb = frameBytes;
             if (t == null || fb <= 0) {
-                sleep(20);
+                // 自测时抢过录音设备，AudioTrack 可能被系统收走：能重建就重建
+                if (sampleRate > 0) {
+                    try {
+                        setupAudio(sampleRate, channels);
+                        listener.onLog("AudioTrack 掉了，已重建");
+                    } catch (Throwable e) {
+                        listener.onLog("AudioTrack 重建失败: " + e);
+                    }
+                }
+                sleep(200);
                 continue;
             }
             byte[] frame = pop(40);
@@ -293,17 +309,51 @@ final class ReceiverEngine {
                 bufferedFrames = bufferSize();
                 continue;
             }
+            long w0 = SystemClock.elapsedRealtime();
             try {
                 t.write(frame, 0, frame.length);       // 阻塞写入，天然按实时速率推进
+                writtenTotal++;
             } catch (Exception e) {
+                writeErrors++;
+                if (writeErrors == 1) listener.onLog("AudioTrack 写入异常: " + e);
+                if (writeErrors >= 10) {
+                    writeErrors = 0;
+                    listener.onLog("AudioTrack 连续写入失败，重建");
+                    releaseTrack();
+                }
                 sleep(10);
             }
+            blockedTotal += SystemClock.elapsedRealtime() - w0;
             bufferedFrames = bufferSize();
         }
     }
 
     private int bufferSize() {
         synchronized (lock) { return buffer.size(); }
+    }
+
+    /** 把积压裁到目标深度，并把 nextSeq 对到新的队首。必须在 lock 内调用。 */
+    private void trimToTargetLocked() {
+        while (buffer.size() > TARGET_DEPTH) {
+            Long oldest = buffer.firstKey();
+            if (oldest == null) return;
+            buffer.remove(oldest);
+            lostTotal++;
+        }
+        Long head = buffer.isEmpty() ? null : buffer.firstKey();
+        if (head != null) nextSeq = head;
+    }
+
+    /** 丢一帧把延迟拉回来。必须在 lock 外调用。 */
+    private void trimOneLocked() {
+        synchronized (lock) {
+            if (buffer.size() <= TARGET_DEPTH) return;
+            Long oldest = buffer.firstKey();
+            if (oldest == null) return;
+            buffer.remove(oldest);
+            lostTotal++;
+            if (nextSeq <= oldest) nextSeq = oldest + 1;
+        }
     }
 
     private void statsLoop() {
@@ -313,7 +363,12 @@ final class ReceiverEngine {
             long now = receivedCount.get();
             packetsPerSec = now - last;
             last = now;
+            writtenPerSec = writtenTotal - lastWritten;
+            lastWritten = writtenTotal;
+            writeBlockedMs = blockedTotal - lastBlocked;
+            lastBlocked = blockedTotal;
             bufferedFrames = bufferSize();
+            if (bufferedFrames > TARGET_DEPTH + 1) trimOneLocked();
             sendStats();
         }
     }
@@ -329,6 +384,8 @@ final class ReceiverEngine {
         Protocol.writeShortLE(out, Protocol.HEADER_SIZE + 2, Math.min(65535, bufferedFrames));
         Protocol.writeShortLE(out, Protocol.HEADER_SIZE + 4, (int) Math.min(65535, underruns));
         Protocol.writeShortLE(out, Protocol.HEADER_SIZE + 6, (int) Math.min(65535, lostTotal));
+        Protocol.writeShortLE(out, Protocol.HEADER_SIZE + 8, (int) Math.min(65535, writtenPerSec));
+        Protocol.writeShortLE(out, Protocol.HEADER_SIZE + 10, (int) Math.min(65535, writeBlockedMs));
         try {
             s.send(new DatagramPacket(out, out.length, addr, peerPort));
         } catch (IOException ignored) {

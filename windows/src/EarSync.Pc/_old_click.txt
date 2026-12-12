@@ -1,0 +1,37 @@
+    /// <summary>在默认输出设备上播 1kHz 点击，每 N 毫秒一次——用于"双声对比"测真实延迟。</summary>
+    private static int RunClick(Dictionary<string, string?> opts)
+    {
+        double secs = opts.TryGetValue("seconds", out var s) && double.TryParse(s, out var sv) ? sv : 40;
+        int everyMs = opts.TryGetValue("every", out var e) && int.TryParse(e, out var ev) ? ev : 2000;
+        const int rate = 48000;
+        int total = (int)(secs * rate);
+        var pcm = new short[total * 2];
+        int burst = rate * 30 / 1000;
+        for (long ms = 800; ms < secs * 1000; ms += everyMs)
+        {
+            int start = (int)(ms * rate / 1000);
+            for (int i = 0; i < burst && start + i < total; i++)
+            {
+                double v = 0.35 * Math.Sin(2 * Math.PI * 1000.0 * i / rate) * (1.0 - (double)i / burst);
+                short s16 = (short)(v * 32767);
+                pcm[(start + i) * 2] = s16;
+                pcm[(start + i) * 2 + 1] = s16;
+            }
+        }
+        var bytes = new byte[pcm.Length * 2];
+        Buffer.BlockCopy(pcm, 0, bytes, 0, bytes.Length);
+        var wp = new NAudio.Wave.BufferedWaveProvider(new NAudio.Wave.WaveFormat(rate, 16, 2))
+        {
+            DiscardOnBufferOverflow = true,
+            BufferDuration = TimeSpan.FromSeconds(secs + 2),
+        };
+        wp.AddSamples(bytes, 0, bytes.Length);
+        using var wo = new NAudio.Wave.WaveOutEvent();
+        wo.Init(wp);
+        wo.Play();
+        Console.WriteLine($"[click] 1kHz 点击 每 {everyMs}ms 一次，共 {secs:F0}s，从默认输出设备播放");
+        Thread.Sleep((int)(secs * 1000));
+        wo.Stop();
+        return 0;
+    }
+

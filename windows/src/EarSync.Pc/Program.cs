@@ -2,6 +2,7 @@ using System.Buffers.Binary;
 using System.Net;
 using System.Net.Sockets;
 using EarSync.Core;
+using NAudio.Wave;
 
 namespace EarSync.Pc;
 
@@ -23,6 +24,8 @@ internal static class Program
             return cmd switch
             {
                 "list" => Devices(),
+            "click" => RunClick(opts),
+            "volume" => RunVolume(opts),
                 "send" => RunSender(opts),
                 "receive" or "recv" => RunReceiver(opts),
                 "measure" => Measure.Run(opts),
@@ -82,6 +85,147 @@ internal static class Program
         return 1;
     }
 
+    /// <summary>
+    /// 在默认输出设备上播 1kHz 点击，每 N 毫秒一次。
+    /// 加 --record 时同时用默认麦克风录音，自动找"外放声 + 耳机声"这一对，算真实端到端延迟（同一台机器同一个时钟）。
+    /// </summary>
+    private static int RunClick(Dictionary<string, string?> opts)
+    {
+        double secs = opts.TryGetValue("seconds", out var s) && double.TryParse(s, out var sv) ? sv : 40;
+        int everyMs = opts.TryGetValue("every", out var e) && int.TryParse(e, out var ev) ? ev : 2000;
+        bool record = opts.ContainsKey("record");
+        const int rate = 48000;
+        int total = (int)(secs * rate);
+        var pcm = new short[total * 2];
+        int burst = rate * 30 / 1000;
+        for (long ms = 800; ms < secs * 1000; ms += everyMs)
+        {
+            int start = (int)(ms * rate / 1000);
+            for (int i = 0; i < burst && start + i < total; i++)
+            {
+                double v = 0.80 * Math.Sin(2 * Math.PI * 1000.0 * i / rate) * (1.0 - (double)i / burst);
+                short s16 = (short)(v * 32767);
+                pcm[(start + i) * 2] = s16;
+                pcm[(start + i) * 2 + 1] = s16;
+            }
+        }
+        var bytes = new byte[pcm.Length * 2];
+        Buffer.BlockCopy(pcm, 0, bytes, 0, bytes.Length);
+        var wp = new NAudio.Wave.BufferedWaveProvider(new NAudio.Wave.WaveFormat(rate, 16, 2))
+        {
+            DiscardOnBufferOverflow = true,
+            BufferDuration = TimeSpan.FromSeconds(secs + 2),
+        };
+        wp.AddSamples(bytes, 0, bytes.Length);
+
+        using var en = new NAudio.CoreAudioApi.MMDeviceEnumerator();
+
+        // 录音（默认麦克风，WaveInEvent 走 WinMM，稳定且不受 WASAPI 端点状态影响）
+        var mono = new List<float>();
+        int micRate = 16000;
+        NAudio.Wave.WaveInEvent? cap = null;
+        if (record)
+        {
+            cap = new NAudio.Wave.WaveInEvent
+            {
+                WaveFormat = new NAudio.Wave.WaveFormat(16000, 1),
+                BufferMilliseconds = 20,
+                NumberOfBuffers = 8,
+            };
+            Console.WriteLine($"[click] 麦克风: 默认设备  {cap.WaveFormat}");
+            cap.DataAvailable += (o, a) =>
+            {
+                int n = a.BytesRecorded / 2;
+                for (int i = 0; i < n; i++)
+                    mono.Add(BitConverter.ToInt16(a.Buffer, i * 2) / 32768f);
+            };
+            cap.StartRecording();
+        }
+        // 默认用 WAVE_MAPPER 可能被虚拟声卡（如 FxSound）劫走，导致声音既听不见、也采不到：
+        // 指定 --device 时用 WASAPI 直接推给那个端点
+        NAudio.Wave.IWavePlayer wo;
+        NAudio.CoreAudioApi.MMDevice? target = null;
+        if (opts.TryGetValue("device", out var dsub) && !string.IsNullOrWhiteSpace(dsub))
+        {
+            foreach (var d in en.EnumerateAudioEndPoints(NAudio.CoreAudioApi.DataFlow.Render, NAudio.CoreAudioApi.DeviceState.Active))
+            {
+                if (d.FriendlyName.Contains(dsub, StringComparison.OrdinalIgnoreCase)) { target = d; break; }
+            }
+            if (target == null) { Console.Error.WriteLine($"没找到输出设备: {dsub}"); return 1; }
+            Console.WriteLine($"[click] 输出端点: {target.FriendlyName}");
+        }
+        if (target != null)
+        {
+            var w2 = new NAudio.Wave.WasapiOut(target, NAudio.CoreAudioApi.AudioClientShareMode.Shared, false, 30);
+            w2.Init(wp);
+            w2.Play();
+            wo = w2;
+        }
+        else
+        {
+            var w2 = new NAudio.Wave.WaveOutEvent();
+            w2.Init(wp);
+            w2.Play();
+            wo = w2;
+        }
+        Console.WriteLine($"[click] 1kHz 点击 每 {everyMs}ms 一次，共 {secs:F0}s，从默认输出设备播放");
+        Thread.Sleep((int)(secs * 1000));
+        wo.Stop();
+        if (!record || cap == null) { target?.Dispose(); return 0; }
+        target?.Dispose();
+
+        cap.StopRecording();
+        cap.Dispose();
+
+        // 1ms 能量包络
+        float[] buf;
+        lock (mono) buf = mono.ToArray();
+        int step = Math.Max(1, micRate / 1000);
+        int cells = buf.Length / step;
+        if (cells < 10) { Console.WriteLine("[click] 录音太短"); return 0; }
+        var env = new float[cells];
+        float peak = 0;
+        for (int i = 0; i < cells; i++)
+        {
+            float m = 0;
+            for (int k = 0; k < step; k++) m = Math.Max(m, Math.Abs(buf[i * step + k]));
+            env[i] = m;
+            peak = Math.Max(peak, m);
+        }
+
+        var ons = new List<double>();
+        double last = -1;
+        for (int i = 0; i < cells; i++)
+        {
+            if (env[i] > peak * 0.18 && i - last > 120)
+            {
+                ons.Add(i);
+                last = i;
+            }
+            else if (env[i] > peak * 0.18)
+            {
+                last = i;   // 同一记声音持续，刷新但不新增
+            }
+        }
+
+        Console.WriteLine($"[click] 录音 {buf.Length / (double)micRate:F2}s  峰值 {peak:F3}");
+        Console.WriteLine($"[click] 检出 {ons.Count} 处声音（ms）: {string.Join(" ", ons.Select(x => x.ToString("F0")))}");
+        var gaps = new List<string>();
+        for (int i = 1; i < ons.Count; i++) gaps.Add((ons[i] - ons[i - 1]).ToString("F0"));
+        Console.WriteLine($"[click] 相邻间隔（ms）: {string.Join(" ", gaps)}");
+        return 0;
+    }
+
+    /// <summary>设置默认输出设备的主音量（0-100）。</summary>
+    private static int RunVolume(Dictionary<string, string?> opts)
+    {
+        int pct = opts.TryGetValue("value", out var v) && int.TryParse(v, out var pv) ? pv : 40;
+        using var en = new NAudio.CoreAudioApi.MMDeviceEnumerator();
+        var dev = en.GetDefaultAudioEndpoint(NAudio.CoreAudioApi.DataFlow.Render, NAudio.CoreAudioApi.Role.Multimedia);
+        dev.AudioEndpointVolume.MasterVolumeLevelScalar = Math.Clamp(pct, 0, 100) / 100f;
+        Console.WriteLine($"[volume] {dev.FriendlyName} -> {pct}%");
+        return 0;
+    }
     private static int Devices()
     {
         Console.WriteLine("== 渲染端点（WASAPI） ==");
@@ -140,12 +284,40 @@ internal static class Program
                           $"{source.Hello.SampleRate}Hz/{source.Hello.Channels}ch  20ms/帧");
 
         long sent = 0;
+        long padded = 0;
+        int frameBytes = 960 * source.Hello.Channels * 2;
+        // 采集是"有多少给多少"的突发节奏，直接发会让线上包率在 48~52 之间抖。
+        // 先入队，再由 pacer 线程按固定 20ms 节拍取一帧发出，线上速率锁死 50.0。
+        var pending = new System.Collections.Concurrent.BlockingCollection<byte[]>(16);
         source.FrameReady += frame =>
         {
-            sender.SendAudio(frame);
-            Interlocked.Increment(ref sent);
+            if (!pending.TryAdd(frame))
+            {
+                pending.TryTake(out _);            // 真落后了就丢最旧的一帧，宁可丢也不要越积越晚
+                pending.TryAdd(frame);
+            }
         };
         source.Start();
+
+        var silence = new byte[frameBytes];
+        var pacer = new Thread(() =>
+        {
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            long n = 0;
+            while (!cts.IsCancellationRequested)
+            {
+                long dueMs = n * 20;
+                long wait = dueMs - sw.ElapsedMilliseconds;
+                if (wait > 2) Thread.Sleep((int)(wait - 1));
+                while (sw.ElapsedMilliseconds < dueMs && !cts.IsCancellationRequested) Thread.SpinWait(300);
+                if (cts.IsCancellationRequested) break;
+                if (pending.TryTake(out var frame, 0)) sender.SendAudio(frame);
+                else { sender.SendAudio(silence); Interlocked.Increment(ref padded); }
+                Interlocked.Increment(ref sent);
+                n++;
+            }
+        }) { IsBackground = true, Name = "pacer" };
+        pacer.Start();
 
         var total = System.Diagnostics.Stopwatch.StartNew();
         var reportTimer = System.Diagnostics.Stopwatch.StartNew();
@@ -160,12 +332,14 @@ internal static class Program
                 double secs = reportTimer.Elapsed.TotalSeconds;
                 var frames = Interlocked.Exchange(ref sent, 0);
                 reportTimer.Restart();
-                Console.WriteLine($"[send] {total.Elapsed.TotalSeconds,5:F0}s  {frames / secs,5:F1} 帧/s" +
+                Console.WriteLine($"[send] {total.Elapsed.TotalSeconds,5:F0}s  {frames / secs,5:F1} 帧/s  补={Interlocked.Read(ref padded)}" +
                                   phone.Describe());
             }
         }
 
         source.Stop();
+        cts.Cancel();
+        pacer.Join(500);
         return 0;
     }
 
@@ -177,13 +351,15 @@ internal static class Program
         public long Underruns = -1;
         public long Lost = -1;
         public long RttMs = -1;
+        public long WrittenPerSec = -1;
+        public long WriteBlockedMs = -1;
         public long UpdatedAtMs;
 
         public string Describe()
         {
             if (UpdatedAtMs == 0) return "   手机: 无上报";
             if (Environment.TickCount64 - UpdatedAtMs > 3000) return "   手机: 停止上报";
-            return $"   手机: {PacketsPerSec,3} pkt/s  buf={Buffered}  欠载={Underruns}  丢={Lost}  RTT={RttMs}ms";
+            return $"   手机: {PacketsPerSec,3} pkt/s  buf={Buffered}  欠载={Underruns}  丢={Lost}  写={WrittenPerSec}/s 阻塞={WriteBlockedMs}ms RTT={RttMs}ms";
         }
     }
 
@@ -228,6 +404,11 @@ internal static class Program
             stats.Buffered = BinaryPrimitives.ReadUInt16LittleEndian(p[2..]);
             stats.Underruns = BinaryPrimitives.ReadUInt16LittleEndian(p[4..]);
             stats.Lost = BinaryPrimitives.ReadUInt16LittleEndian(p[6..]);
+            if (p.Length >= 12)
+            {
+                stats.WrittenPerSec = BinaryPrimitives.ReadUInt16LittleEndian(p[8..]);
+                stats.WriteBlockedMs = BinaryPrimitives.ReadUInt16LittleEndian(p[10..]);
+            }
             stats.UpdatedAtMs = Environment.TickCount64;
         }
     }

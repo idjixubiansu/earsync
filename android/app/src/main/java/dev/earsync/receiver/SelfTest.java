@@ -199,6 +199,84 @@ public final class SelfTest {
         return sb.toString();
     }
 
+    /**
+     * 双声自测：电脑一边外放、一边把同一段声音推过来，手机录 8 秒。
+     * 录音里每次响都会出现"两个声音"——先到的走空气直达，后到的绕了一圈。
+     * 两者间隔就是 PC 出声 → 你从耳机听到 的总延迟，不需要任何一端对时。
+     */
+    public static void runDouble(Context ctx, Callback cb) {
+        new Thread(() -> {
+            try {
+                cb.onResult(recordPairs(ctx));
+            } catch (Throwable e) {
+                cb.onResult("双声自测失败: " + e);
+            }
+        }).start();
+    }
+
+    private static String recordPairs(Context ctx) throws Exception {
+        int minRec = AudioRecord.getMinBufferSize(RATE, AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT);
+        AudioRecord rec = openRecorder(Math.max(minRec * 4, RATE));
+        int total = 8 * RATE;
+        short[] buf = new short[total];
+        int got = 0;
+        rec.startRecording();
+        while (got < total) {
+            int n = rec.read(buf, got, total - got);
+            if (n <= 0) break;
+            got += n;
+        }
+        rec.stop();
+        rec.release();
+
+        int hop = RATE / 1000;
+        int win = hop * 2;
+        int frames = got / hop;
+        double[] env = new double[frames];
+        for (int i = 0; i < frames; i++) {
+            int s = i * hop;
+            int e = Math.min(s + win, got);
+            double sum = 0;
+            for (int k = s; k < e; k++) sum += (double) buf[k] * buf[k];
+            env[i] = Math.sqrt(sum / Math.max(1, e - s));
+        }
+        double peak = 0;
+        for (double v : env) peak = Math.max(peak, v);
+        if (peak < 40) {
+            return "双声自测：录音太轻（峰值 " + (int) peak + "），把电脑音量调大些再来一次";
+        }
+
+        java.util.ArrayList<Integer> on = new java.util.ArrayList<>();
+        int last = -1000;
+        double th = 0.18 * peak;
+        for (int i = 1; i < frames; i++) {
+            if (env[i] > th && env[i - 1] <= th && i - last >= 120) { on.add(i); last = i; }
+        }
+
+        StringBuilder sb = new StringBuilder();
+        sb.append("双声自测：录音 ").append(String.format(java.util.Locale.US, "%.2f", got / (double) RATE))
+          .append(" 秒，峰值 ").append((int) peak).append('\n');
+        sb.append("检出 ").append(on.size()).append(" 处声音（ms）：");
+        for (int i = 0; i < on.size() && i < 24; i++) sb.append(on.get(i)).append(i + 1 < Math.min(on.size(), 24) ? " " : "");
+        sb.append('\n');
+
+        java.util.ArrayList<Integer> gaps = new java.util.ArrayList<>();
+        for (int i = 0; i + 1 < on.size(); i++) {
+            int g = on.get(i + 1) - on.get(i);
+            if (g >= 60 && g <= 3000) gaps.add(g);
+        }
+        if (gaps.isEmpty()) {
+            sb.append("没找到成对的「直达声 + 耳机声」，确认电脑和耳机同时出声");
+            return sb.toString();
+        }
+        java.util.Collections.sort(gaps);
+        int med = gaps.get(gaps.size() / 2);
+        sb.append("两声间隔（ms）：");
+        for (int i = 0; i < gaps.size() && i < 12; i++) sb.append(gaps.get(i)).append(' ');
+        sb.append("\n中位数 ").append(med).append(" ms ← PC 出声到你从耳机听到的总延迟");
+        return sb.toString();
+    }
     private static AudioRecord openRecorder(int bufBytes) {
         try {
             AudioRecord r = new AudioRecord(MediaRecorder.AudioSource.MIC, RATE,

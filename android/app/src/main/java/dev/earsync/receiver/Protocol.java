@@ -12,7 +12,7 @@ final class Protocol {
     static final int TYPE_PONG = 4;
     /** 手机 -> PC 的回传统计：fps(u16) buffered(u16) underrun(u16) gap(u16)，共 8 字节 */
     static final int TYPE_STATS = 5;
-    static final int STATS_SIZE = 8;
+    static final int STATS_SIZE = 12;
 
     private Protocol() {}
 

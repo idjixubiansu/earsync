@@ -79,6 +79,11 @@ public final class MainActivity extends Activity {
         selfTest.setOnClickListener(v -> runSelfTest());
         root.addView(selfTest);
 
+        Button doubleTest = new Button(this);
+        doubleTest.setText("双声自测（电脑外放+耳机，8 秒）");
+        doubleTest.setOnClickListener(v -> runDoubleTest());
+        root.addView(doubleTest);
+
         stView = new TextView(this);
         stView.setTextSize(13);
         stView.setText("自测结果会显示在这里");
@@ -134,6 +139,14 @@ public final class MainActivity extends Activity {
     @Override
     public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == 3) {
+            if (grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
+                runDoubleTest();
+            } else {
+                stView.setText("没有麦克风权限，无法双声自测");
+            }
+            return;
+        }
         if (requestCode == 2) {
             if (grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
                 runSelfTest();
@@ -141,6 +154,15 @@ public final class MainActivity extends Activity {
                 stView.setText("没有麦克风权限，无法自测");
             }
         }
+    }
+
+    private void runDoubleTest() {
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, 3);
+            return;
+        }
+        stView.setText("录音 8 秒… 电脑那边正同时外放和推流，别出声");
+        SelfTest.runDouble(this, text -> runOnUiThread(() -> stView.setText(text)));
     }
 
     private void runSelfTest() {
