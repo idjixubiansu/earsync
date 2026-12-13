@@ -312,6 +312,13 @@ internal static class Program
                 long per = Volatile.Read(ref periodUs[0]);
                 long dueUs = n * per;
                 double nowUs = sw.Elapsed.TotalMilliseconds * 1000.0;
+                // 线程被抢走导致落后时，绝不能"快速补发"：那会变成 60帧/s 的突发，
+                // 手机端抖动缓冲会被这串突发打穿（buf 冲到 8 再掉到 0）。落后就重新对齐。
+                if (nowUs - dueUs > per * 3)
+                {
+                    n = (long)(nowUs / per);
+                    dueUs = n * per;
+                }
                 double waitUs = dueUs - nowUs;
                 if (waitUs > 2000) Thread.Sleep((int)(waitUs / 1000.0) - 1);
                 while (sw.Elapsed.TotalMilliseconds * 1000.0 < dueUs && !cts.IsCancellationRequested) Thread.SpinWait(300);
@@ -341,9 +348,9 @@ internal static class Program
                 int pm = Volatile.Read(ref periodUs[0]);
                 if (phone.Buffered > 0)
                 {
-                    if (phone.UnderrunDelta >= 2) pm = Math.Max(19500, pm - 50);
-                    else if (phone.Buffered >= 5) pm = Math.Min(20500, pm + 25);
-                    else if (phone.UnderrunDelta == 0 && phone.Buffered <= 2) pm = Math.Max(19600, pm - 25);
+                    long depth = phone.TargetDepth > 0 ? phone.TargetDepth : 3;
+                    if (phone.Buffered >= depth + 2) pm = Math.Min(20100, pm + 25);          // 积压：放慢
+                    else if (phone.Buffered <= depth - 1 && phone.UnderrunDelta > 0) pm = Math.Max(19900, pm - 25); // 见底：加快
                     Volatile.Write(ref periodUs[0], pm);
                 }
                 Console.WriteLine($"[send] {total.Elapsed.TotalSeconds,5:F0}s  {frames / secs,5:F1} 帧/s  补={Interlocked.Read(ref padded)}  节拍={pm / 1000.0:F2}ms" +
@@ -367,6 +374,8 @@ internal static class Program
         public long RttMs = -1;
         public long WrittenPerSec = -1;
         public long WriteBlockedMs = -1;
+        public long TargetDepth = -1;
+        public long RealUnderruns = -1;
         public long UnderrunDelta = 0;
         public long PrevUnderruns = -1;
         public long UpdatedAtMs;
@@ -375,7 +384,7 @@ internal static class Program
         {
             if (UpdatedAtMs == 0) return "   手机: 无上报";
             if (Environment.TickCount64 - UpdatedAtMs > 3000) return "   手机: 停止上报";
-            return $"   手机: {PacketsPerSec,3} pkt/s  buf={Buffered}  欠载={Underruns}  丢={Lost}  写={WrittenPerSec}/s 阻塞={WriteBlockedMs}ms RTT={RttMs}ms";
+            return $"   手机: {PacketsPerSec,3} pkt/s  buf={Buffered}  深={TargetDepth}  欠载={Underruns}  真欠={RealUnderruns}  丢={Lost}  写={WrittenPerSec}/s 阻塞={WriteBlockedMs}ms RTT={RttMs}ms";
         }
     }
 
@@ -429,6 +438,8 @@ internal static class Program
             {
                 stats.WrittenPerSec = BinaryPrimitives.ReadUInt16LittleEndian(p[8..]);
                 stats.WriteBlockedMs = BinaryPrimitives.ReadUInt16LittleEndian(p[10..]);
+                if (p.Length >= 14) stats.TargetDepth = BinaryPrimitives.ReadUInt16LittleEndian(p[12..]);
+            if (p.Length >= 16) stats.RealUnderruns = BinaryPrimitives.ReadUInt16LittleEndian(p[14..]);
             }
             stats.UpdatedAtMs = Environment.TickCount64;
         }

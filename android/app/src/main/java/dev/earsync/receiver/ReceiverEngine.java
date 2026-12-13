@@ -29,9 +29,14 @@ final class ReceiverEngine {
     }
 
     private static final String TAG = "EarSync";
-    private static final int TARGET_DEPTH = 3;   // 帧（60ms，给时钟漂移留余量）
+    private static final int MIN_DEPTH = 3;        // 帧（60ms，给时钟漂移留余量）
+    private static final int MAX_ADAPT_DEPTH = 6;  // 帧（120ms，抖动大时的上限）
     private static final int MAX_DEPTH = 8;
     private static final int MAX_PACKET = 4096;
+
+    private volatile int targetDepth = MIN_DEPTH;  // 自适应抖动缓冲深度（帧）
+    private int underrunsWindow;                   // 本统计秒内的欠载次数
+    private long lastUnderrunAt;                   // 上次欠载的时刻
 
     private final int port;
     private final Listener listener;
@@ -58,10 +63,14 @@ final class ReceiverEngine {
     volatile long underruns;
     volatile long writtenPerSec;
     private int writeErrors;
+    private int realUnderruns;      // 真正听得到的断音：AudioTrack 也快空了
     volatile long writeBlockedMs;
     private long writtenTotal;
     private long blockedTotal;
     private long lastWritten;
+    private long writtenFrames;      // 本 track 累计写入帧数
+    private long lastHead;           // 上次读到的播放头位置
+    private static final int MAX_PENDING_FRAMES = 3;   // AudioTrack 里最多积压 3 帧(60ms)
     private long lastBlocked;
     volatile long delayMin = -1;
     volatile long delayNow = -1;
@@ -182,6 +191,8 @@ final class ReceiverEngine {
         sampleRate = rate;
         channels = ch;
         frameBytes = rate / 50 * ch * 2;
+        writtenFrames = 0;
+        lastHead = 0;
 
         // 低延迟要点：AudioTrack 自己的缓冲要尽量小，否则会和抖动缓冲叠加成双重延迟
         int minBuf = AudioTrack.getMinBufferSize(rate,
@@ -222,6 +233,8 @@ final class ReceiverEngine {
             track = null;
         }
         frameBytes = 0;
+        writtenFrames = 0;
+        lastHead = 0;
     }
 
     // -------------------------------------------------------------- buffer
@@ -246,7 +259,7 @@ final class ReceiverEngine {
             }
             buffer.put(seq, data);
 
-            if (!primed && buffer.size() >= TARGET_DEPTH) {
+            if (!primed && buffer.size() >= targetDepth) {
                 trimToTargetLocked();
                 primed = true;
             }
@@ -259,7 +272,7 @@ final class ReceiverEngine {
         synchronized (lock) {
             long deadline = SystemClock.elapsedRealtime() + timeoutMs;
             while (running) {
-                if (!primed && buffer.size() >= TARGET_DEPTH) {
+                if (!primed && buffer.size() >= targetDepth) {
                     trimToTargetLocked();
                     primed = true;
                 }
@@ -315,11 +328,25 @@ final class ReceiverEngine {
                 sleep(200);
                 continue;
             }
+            // 用播放头位置给 AudioTrack 设上限：不管 write 是否阻塞（深缓冲与低延迟
+            // 路径切换时行为会变），待播帧数都不超过 MAX_PENDING_FRAMES
+            long head = t.getPlaybackHeadPosition() & 0xFFFFFFFFL;
+            if (head < lastHead) writtenFrames = 0;      // track 被系统重置过
+            lastHead = head;
+            long pending = writtenFrames - head;
+            if (pending > (long) (sampleRate / 50) * MAX_PENDING_FRAMES) {
+                sleep(2);
+                bufferedFrames = bufferSize();
+                continue;
+            }
             byte[] frame = pop(40);
             if (frame == null) {
                 // 真的没数据：计数后直接等下一轮，不要写静音帧——写静音会把
                 // AudioTrack 灌满，凭空多出几十毫秒的延迟
                 underruns++;
+                underrunsWindow++;
+                if (pending * 1000L / Math.max(1, sampleRate) < 20L) realUnderruns++;
+                lastUnderrunAt = SystemClock.elapsedRealtime();
                 bufferedFrames = bufferSize();
                 continue;
             }
@@ -327,6 +354,7 @@ final class ReceiverEngine {
             try {
                 t.write(frame, 0, frame.length);       // 阻塞写入，天然按实时速率推进
                 writtenTotal++;
+                writtenFrames += Math.max(1, frame.length / Math.max(2, channels * 2));
             } catch (Exception e) {
                 writeErrors++;
                 if (writeErrors == 1) listener.onLog("AudioTrack 写入异常: " + e);
@@ -348,7 +376,7 @@ final class ReceiverEngine {
 
     /** 把积压裁到目标深度，并把 nextSeq 对到新的队首。必须在 lock 内调用。 */
     private void trimToTargetLocked() {
-        while (buffer.size() > TARGET_DEPTH) {
+        while (buffer.size() > targetDepth) {
             Long oldest = buffer.firstKey();
             if (oldest == null) return;
             buffer.remove(oldest);
@@ -361,7 +389,7 @@ final class ReceiverEngine {
     /** 丢一帧把延迟拉回来。必须在 lock 外调用。 */
     private void trimOneLocked() {
         synchronized (lock) {
-            if (buffer.size() <= TARGET_DEPTH) return;
+            if (buffer.size() <= targetDepth) return;
             Long oldest = buffer.firstKey();
             if (oldest == null) return;
             buffer.remove(oldest);
@@ -382,8 +410,25 @@ final class ReceiverEngine {
             writeBlockedMs = blockedTotal - lastBlocked;
             lastBlocked = blockedTotal;
             bufferedFrames = bufferSize();
-            if (bufferedFrames > TARGET_DEPTH + 1) trimOneLocked();
+            if (bufferedFrames > targetDepth + 1) trimOneLocked();
+            // 自适应：1 秒内欠载 >=4 次说明缓冲太浅，加深一帧；平稳 12 秒后回落
+            long sinceUnderrun = SystemClock.elapsedRealtime() - lastUnderrunAt;
+            if (underrunsWindow >= 4 && targetDepth < MAX_ADAPT_DEPTH) {
+                targetDepth++;
+                underrunsWindow = 0;
+                lastUnderrunAt = SystemClock.elapsedRealtime();
+                listener.onLog("抖动变大，缓冲加深到 " + targetDepth * 20 + "ms");
+            } else if (sinceUnderrun > 12000 && targetDepth > MIN_DEPTH) {
+                targetDepth--;
+                underrunsWindow = 0;
+                listener.onLog("抖动平稳，缓冲回到 " + targetDepth * 20 + "ms");
+            } else {
+                underrunsWindow = 0;
+            }
             sendStats();
+            Log.i(TAG, "stats fps=" + packetsPerSec + " buf=" + bufferedFrames + " depth=" + targetDepth
+                    + " under=" + underruns + " lost=" + lostTotal + " written=" + writtenPerSec
+                    + " blocked=" + writeBlockedMs + " pend=" + ((writtenFrames - lastHead) * 1000L / Math.max(1, sampleRate)));
         }
     }
 
@@ -400,6 +445,8 @@ final class ReceiverEngine {
         Protocol.writeShortLE(out, Protocol.HEADER_SIZE + 6, (int) Math.min(65535, lostTotal));
         Protocol.writeShortLE(out, Protocol.HEADER_SIZE + 8, (int) Math.min(65535, writtenPerSec));
         Protocol.writeShortLE(out, Protocol.HEADER_SIZE + 10, (int) Math.min(65535, writeBlockedMs));
+        Protocol.writeShortLE(out, Protocol.HEADER_SIZE + 12, targetDepth);
+        Protocol.writeShortLE(out, Protocol.HEADER_SIZE + 14, (int) Math.min(65535, realUnderruns));
         try {
             s.send(new DatagramPacket(out, out.length, addr, peerPort));
         } catch (IOException ignored) {

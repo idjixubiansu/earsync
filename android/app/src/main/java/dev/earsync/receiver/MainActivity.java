@@ -103,6 +103,12 @@ public final class MainActivity extends Activity {
 
         setContentView(root);
 
+        // 允许 adb 直接拉起接收端：am start -n dev.earsync.receiver/.MainActivity --ez start true
+        if (getIntent() != null && getIntent().getBooleanExtra("start", false)) {
+            startReceiver();
+            toggle.setText("停止");
+        }
+
         if (Build.VERSION.SDK_INT >= 33
                 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, 1);
